@@ -1,6 +1,6 @@
 name: "Stream mqtt from Enphase Envoy"
 description: "Converts Envoy Json to mqtt - V5, v7 and v8 with batteries"
-version: "1.0.26"
+version: "1.0.27"
 slug: "envoy_to_mqtt_json"
 init: false
 arch:
@@ -20,6 +20,7 @@ options:
   USE_FREEDS: false
   BATTERY_INSTALLED: false
   DEBUG: false
+  INVERTERS: false
   # POLL_INTERVAL and RETRY_DELAY are optional. 
   # Leave blank to use the script's default values.
 
@@ -40,4 +41,9 @@ schema:
   BATTERY_INSTALLED: bool
   DEBUG: bool
   POLL_INTERVAL: float?
+  # Per-microinverter data (firmware 7 and 8), published retained to
+  # INVERTERS_TOPIC (default: MQTT_TOPIC + "/inverters") every INVERTERS_INTERVAL s (default 60).
+  INVERTERS: bool?
+  INVERTERS_INTERVAL: float?
+  INVERTERS_TOPIC: str?
   RETRY_DELAY: float?  

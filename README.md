@@ -364,6 +364,9 @@ runs entirely from the environment.
 | `DEBUG` | `false` | Verbose debug logging |
 | `POLL_INTERVAL` | `0.6` (`1.0` for `production.json`) | Seconds to wait after a successful poll (FW7/8 only). Leave unset to use default timings. |
 | `RETRY_DELAY` | `0` | Seconds to wait after a failed request before retrying. Values below `1` are treated as `1`, so a missing Envoy cannot flood the log. |
+| `INVERTERS` | `false` | Also publish per-microinverter data (FW7/8, see below) |
+| `INVERTERS_INTERVAL` | `60` | Seconds between microinverter polls (minimum `10`; the micros report to the Envoy about every 5-15 minutes) |
+| `INVERTERS_TOPIC` | `MQTT_TOPIC` + `/inverters` | Topic for the retained microinverter document |
 
 Booleans accept `true` or `false`. Numeric values use a dot as decimal
 separator (e.g. `0.6`); invalid values fall back to the default. The path to
@@ -380,6 +383,44 @@ __Note:__
 git clone https://github.com/eclipse/paho.mqtt.python
 cd paho.mqtt.python
 python setup.py install
+```
+
+### Per-microinverter data (`INVERTERS`)
+
+With `INVERTERS: true` (firmware 7 and 8) a second loop polls
+`/api/v1/production/inverters` and `/ivp/pdm/device_data` every
+`INVERTERS_INTERVAL` seconds and publishes one **retained** JSON document to
+`INVERTERS_TOPIC`:
+
+```json
+{"timestamp": 1797723880, "count": 82, "inverters": {
+  "122342037731": {"w": 112, "max_w": 366, "last_report": 1797692927,
+                   "wh_lifetime": 554533.5, "wh_today": 812, "wh_yesterday": 165, "wh_week": 1351,
+                   "reading_end": 1797692927, "ac_v": 236.719, "ac_a": 0.066, "ac_hz": 49.998,
+                   "dc_v": 16.848, "dc_a": 0.043, "temp": 13}}}
+```
+
+`/ivp/pdm/device_data` does not always list every microinverter, so each one
+keeps its last known values: `wh_lifetime` never goes backwards, it pauses and
+catches up. After a restart the values are restored from the retained message.
+
+Example: the summed production of a group of micros (e.g. one roof side) as an
+energy sensor for the Energy dashboard:
+
+```yaml
+mqtt:
+  sensor:
+    - name: "PV roof north-east energy"
+      unique_id: pv_roof_ne_energy
+      state_topic: "/envoy/json/inverters"
+      unit_of_measurement: "kWh"
+      device_class: energy
+      state_class: total_increasing
+      value_template: >
+        {% set sns = ['122342037731', '122342037604'] %}
+        {% set inv = value_json.inverters %}
+        {% set vals = sns | select('in', inv) | map('extract', inv) | map(attribute='wh_lifetime', default=none) | reject('none') | list %}
+        {{ (vals | sum / 1000) | round(3) if vals | count == sns | count else none }}
 ```
 
 ## To manually run Script

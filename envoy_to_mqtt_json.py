@@ -97,6 +97,11 @@ BATTERY_INSTALLED= get_bool_option("BATTERY_INSTALLED")
 DEBUG= get_bool_option("DEBUG")
 MQTT_TOPIC_FREEDS = "Inverter/GridWatts"
 RETRY_DELAY = get_float_option("RETRY_DELAY", 0)
+# Per-microinverter data (firmware 7 and 8): polled on its own thread and
+# published as one retained JSON document.
+INVERTERS = get_bool_option("INVERTERS")
+INVERTERS_INTERVAL = max(get_float_option("INVERTERS_INTERVAL", 60), 10)
+INVERTERS_TOPIC = get_option("INVERTERS_TOPIC") or MQTT_TOPIC.rstrip("/") + "/inverters"
 ####  End Settings - no changes after this line
 
 #Password generator
@@ -281,6 +286,8 @@ def on_connect(client, userdata, flags, rc):
         # Subscribe to our incoming topic
         client.subscribe(MQTT_TOPIC)
         print(dt_string,'Subscribed to MQTT_TOPIC:', "{0}".format(MQTT_TOPIC))
+        if INVERTERS and not inverter_cache.data:
+            client.subscribe(INVERTERS_TOPIC)
     elif rc == 1:
         print(dt_string," Connection refused - unacceptable protocol version")
     elif rc == 2:
@@ -306,8 +313,53 @@ def on_disconnect(client, userdata, rc) :
 def on_log(client, userdata, level, buf) :
     print("{0}".format(buf))
 
+def on_message(client, userdata, msg):
+    """Seed the inverter cache from our own retained message after a restart."""
+    if msg.topic == INVERTERS_TOPIC and not inverter_cache.seeded.is_set():
+        inverter_cache.seed(msg.payload)
+        client.unsubscribe(INVERTERS_TOPIC)
+
+
+class InverterCache:
+    """Last known values per microinverter.
+
+    The Envoy's /ivp/pdm/device_data does not always list every micro (some
+    drop out for a while), so each serial keeps its last values and every
+    publish carries all known micros. Lifetime counters therefore never go
+    backwards when a micro is missing - they freeze and catch up later.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.data = {}
+        self.seeded = threading.Event()
+
+    def seed(self, payload):
+        try:
+            stored = json.loads(payload).get('inverters', {})
+        except (ValueError, AttributeError):
+            return
+        with self.lock:
+            for sn, values in stored.items():
+                if isinstance(values, dict):
+                    self.data.setdefault(sn, values)
+        print(dt_string, 'Restored', len(stored), 'microinverters from retained', INVERTERS_TOPIC)
+        self.seeded.set()
+
+    def update(self, sn, values):
+        with self.lock:
+            self.data.setdefault(sn, {}).update(values)
+
+    def snapshot(self):
+        with self.lock:
+            return {sn: dict(v) for sn, v in sorted(self.data.items())}
+
+
+inverter_cache = InverterCache()
+
 client               = mqtt.Client()
 client.on_connect    = on_connect
+client.on_message    = on_message
 #client.on_publish    = on_publish
 client.on_disconnect = on_disconnect
 # Uncomment to enable debug messages
@@ -485,6 +537,110 @@ def scrape_stream_meters():
             print(dt_string, ' Exception fetching stream data: %s' % e)
         time.sleep(delay)
 
+def _milli(value):
+    return None if value is None else round(value / 1000.0, 3)
+
+
+def parse_production_inverters(payload):
+    """/api/v1/production/inverters: every micro, last reported watts."""
+    result = {}
+    for item in payload if isinstance(payload, list) else []:
+        sn = item.get('serialNumber')
+        if sn:
+            result[sn] = {
+                'w': item.get('lastReportWatts'),
+                'max_w': item.get('maxReportWatts'),
+                'last_report': item.get('lastReportDate'),
+            }
+    return result
+
+
+def parse_device_data(payload):
+    """/ivp/pdm/device_data: per-micro energy counters and electrical data.
+
+    Not every micro is listed on every call; missing ones are simply absent.
+    """
+    result = {}
+    if not isinstance(payload, dict):
+        return result
+    for device in payload.values():
+        if not isinstance(device, dict) or device.get('devName') != 'pcu':
+            continue
+        sn = device.get('sn')
+        channels = device.get('channels') or []
+        if not sn or not channels:
+            continue
+        channel = channels[0]
+        reading = channel.get('lastReading') or {}
+        lifetime = (channel.get('lifetime') or {}).get('joulesProduced')
+        watt_hours = channel.get('wattHours') or {}
+        values = {
+            'wh_today': watt_hours.get('today'),
+            'wh_yesterday': watt_hours.get('yesterday'),
+            'wh_week': watt_hours.get('week'),
+            'reading_end': reading.get('endDate'),
+            'ac_v': _milli(reading.get('acVoltageINmV')),
+            'ac_a': _milli(reading.get('acCurrentInmA')),
+            'ac_hz': _milli(reading.get('acFrequencyINmHz')),
+            'dc_v': _milli(reading.get('dcVoltageINmV')),
+            'dc_a': _milli(reading.get('dcCurrentINmA')),
+            'temp': reading.get('channelTemp'),
+        }
+        if lifetime is not None:
+            values['wh_lifetime'] = round(lifetime / 3600.0, 3)
+        result[sn] = {k: v for k, v in values.items() if v is not None}
+    return result
+
+
+def scrape_inverters():
+    """Poll the per-microinverter endpoints and publish one retained document."""
+    global ENVOY_TOKEN
+    inverter_session = requests.Session()  # own connection, independent of the meter loop
+    endpoints = (
+        ('/api/v1/production/inverters', parse_production_inverters),
+        ('/ivp/pdm/device_data', parse_device_data),
+    )
+    # Give the broker a moment to hand back our retained document, so a restart
+    # does not publish a partial set of lifetime counters.
+    if not inverter_cache.seeded.wait(10):
+        print(dt_string, 'No retained microinverter data on', INVERTERS_TOPIC, '- starting empty')
+        inverter_cache.seeded.set()  # from now on ignore our own retained echo
+        client.unsubscribe(INVERTERS_TOPIC)
+    print(dt_string, 'Publishing microinverter data every', INVERTERS_INTERVAL, 's to', INVERTERS_TOPIC)
+    while True:
+        received = 0
+        for path, parse in endpoints:
+            url = 'https://%s%s' % (ENVOY_HOST, path)
+            try:
+                response = inverter_session.get(url, timeout=30, verify=False,
+                                                headers={"Authorization": "Bearer " + ENVOY_TOKEN})
+                if response.status_code == 401:
+                    print(dt_string, 'Failed to autenticate', path, ' generating new token')
+                    ENVOY_TOKEN = token_gen(None)
+                    response = inverter_session.get(url, timeout=30, verify=False,
+                                                    headers={"Authorization": "Bearer " + ENVOY_TOKEN})
+                if response.status_code != 200:
+                    print(dt_string, 'Envoy', path, 'returned', response.status_code)
+                    continue
+                parsed = parse(response.json())
+            except (requests.exceptions.RequestException, ValueError) as e:
+                print(dt_string, 'Exception fetching', path, ': %s' % e)
+                continue
+            if DEBUG: print(dt_string, path, 'returned', len(parsed), 'microinverters')
+            for sn, values in parsed.items():
+                inverter_cache.update(sn, values)
+            received += 1
+        if received:
+            inverters = inverter_cache.snapshot()
+            document = {
+                'timestamp': int(time.time()),
+                'count': len(inverters),
+                'inverters': inverters,
+            }
+            client.publish(topic=INVERTERS_TOPIC, payload=json.dumps(document), qos=0, retain=True)
+        time.sleep(INVERTERS_INTERVAL)
+
+
 def scrape_stream():
     serial = serialNumber.encode("utf-8")
     ENVOY_PASSWORD=emupwGetMobilePasswd(serial, userName)
@@ -536,6 +692,12 @@ def main():
         stream_thread.start()
     else:
         print(dt_string,'Don''t know what version to use, will not start')
+
+    if INVERTERS:
+        if envoy_version in (7, 8):
+            threading.Thread(target=scrape_inverters, daemon=True).start()
+        else:
+            print(dt_string, 'INVERTERS needs firmware 7 or 8, not starting the microinverter poll')
 
 if __name__ == '__main__':
     main()
