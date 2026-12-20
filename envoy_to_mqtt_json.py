@@ -32,6 +32,8 @@ import xml.etree.ElementTree as ET
 import hashlib
 import os
 import sys
+import queue
+import base64
 session = requests.Session()
 
 
@@ -102,6 +104,18 @@ RETRY_DELAY = get_float_option("RETRY_DELAY", 0)
 INVERTERS = get_bool_option("INVERTERS")
 INVERTERS_INTERVAL = max(get_float_option("INVERTERS_INTERVAL", 60), 10)
 INVERTERS_TOPIC = get_option("INVERTERS_TOPIC") or MQTT_TOPIC.rstrip("/") + "/inverters"
+# Production on/off switch (firmware 7 and 8). The Envoy only accepts this from
+# an installer token, so it needs an Enlighten installer account; the feature
+# is off unless both are set. Owner-token polling is not affected.
+ENVOY_INSTALLER_USER = get_option("ENVOY_INSTALLER_USER")
+ENVOY_INSTALLER_PASS = get_option("ENVOY_INSTALLER_PASS")
+PRODUCTION_SWITCH = bool(ENVOY_INSTALLER_USER and ENVOY_INSTALLER_PASS)
+PRODUCTION_TOPIC = get_option("PRODUCTION_TOPIC") or MQTT_TOPIC.rstrip("/") + "/production"
+PRODUCTION_COMMAND_TOPIC = PRODUCTION_TOPIC + "/set"
+PRODUCTION_AVAILABILITY_TOPIC = PRODUCTION_TOPIC + "/available"
+PRODUCTION_INTERVAL = max(get_float_option("PRODUCTION_INTERVAL", 60), 10)
+MQTT_DISCOVERY = get_bool_option("MQTT_DISCOVERY", True)
+DISCOVERY_PREFIX = get_option("DISCOVERY_PREFIX") or "homeassistant"
 ####  End Settings - no changes after this line
 
 #Password generator
@@ -288,6 +302,9 @@ def on_connect(client, userdata, flags, rc):
         print(dt_string,'Subscribed to MQTT_TOPIC:', "{0}".format(MQTT_TOPIC))
         if INVERTERS and not inverter_cache.data:
             client.subscribe(INVERTERS_TOPIC)
+        if PRODUCTION_SWITCH:
+            client.subscribe(PRODUCTION_COMMAND_TOPIC)
+            publish_production_discovery()
     elif rc == 1:
         print(dt_string," Connection refused - unacceptable protocol version")
     elif rc == 2:
@@ -318,6 +335,44 @@ def on_message(client, userdata, msg):
     if msg.topic == INVERTERS_TOPIC and not inverter_cache.seeded.is_set():
         inverter_cache.seed(msg.payload)
         client.unsubscribe(INVERTERS_TOPIC)
+    elif msg.topic == PRODUCTION_COMMAND_TOPIC and PRODUCTION_SWITCH:
+        if msg.retain:
+            # A retained command would be replayed on every restart.
+            print(dt_string, 'Ignoring retained production command on', msg.topic)
+            return
+        command = msg.payload.decode('utf-8', errors='replace').strip().upper()
+        if command in ('ON', 'OFF'):
+            production_commands.put(command)
+        else:
+            print(dt_string, 'Ignoring production command', repr(command), '- expected ON or OFF')
+
+
+production_commands = queue.Queue()
+
+
+def publish_production_discovery():
+    """Announce the production switch to Home Assistant (MQTT discovery)."""
+    if not MQTT_DISCOVERY:
+        return
+    config = {
+        'name': 'PV production',
+        'unique_id': 'envoy_%s_production_mqtt' % serialNumber,
+        'object_id': 'envoy_%s_production_mqtt' % serialNumber,
+        'icon': 'mdi:solar-power',
+        'state_topic': PRODUCTION_TOPIC,
+        'command_topic': PRODUCTION_COMMAND_TOPIC,
+        'availability_topic': PRODUCTION_AVAILABILITY_TOPIC,
+        'payload_on': 'ON',
+        'payload_off': 'OFF',
+        'device': {
+            'identifiers': ['envoy_mqtt_%s' % serialNumber],
+            'name': 'Envoy %s (MQTT)' % serialNumber,
+            'manufacturer': 'Enphase',
+            'serial_number': serialNumber,
+        },
+    }
+    client.publish('%s/switch/envoy_%s/production/config' % (DISCOVERY_PREFIX, serialNumber),
+                   json.dumps(config), qos=1, retain=True)
 
 
 class InverterCache:
@@ -365,6 +420,8 @@ client.on_disconnect = on_disconnect
 # Uncomment to enable debug messages
 #client.on_log       = on_log
 client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+if PRODUCTION_SWITCH:
+    client.will_set(PRODUCTION_AVAILABILITY_TOPIC, 'offline', qos=1, retain=True)
 if DEBUG: print(dt_string, 'Will wait for mqtt connect')
 client.connect(MQTT_HOST,int(MQTT_PORT), 30)
 if DEBUG: print(dt_string, 'Finished waiting for mqtt connect')
@@ -641,6 +698,112 @@ def scrape_inverters():
         time.sleep(INVERTERS_INTERVAL)
 
 
+PRODUCTION_MODE_PATH = '/ivp/mod/603980032/mode/power'
+installer_tokenfile = 'data/token_installer.txt'
+
+
+def token_expiry(token):
+    """Expiry (unix time) from the JWT payload, or 0 if it cannot be read."""
+    try:
+        payload = token.split('.')[1]
+        payload += '=' * (-len(payload) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(payload)).get('exp', 0))
+    except (IndexError, ValueError, AttributeError, TypeError):
+        return 0
+
+
+def installer_token(force=False):
+    """Installer token for the control endpoints.
+
+    Installer tokens are only valid for 12 hours, so the cached one is renewed
+    an hour before it expires (and on any 401).
+    """
+    token = ''
+    if not force and os.path.exists(installer_tokenfile):
+        with open(installer_tokenfile, 'r') as f:
+            token = f.read().strip()
+    if token and token_expiry(token) - time.time() > 3600:
+        return token
+    print(dt_string, 'Generating new installer token')
+    try:
+        response = requests.post('https://enlighten.enphaseenergy.com/login/login.json?',
+                                 data={'user[email]': ENVOY_INSTALLER_USER,
+                                       'user[password]': ENVOY_INSTALLER_PASS}, timeout=30)
+        if response.status_code != 200:
+            print(dt_string, 'Installer login failed with', response.status_code)
+            return None
+        response = requests.post('https://entrez.enphaseenergy.com/tokens', timeout=30,
+                                 json={'session_id': response.json()['session_id'],
+                                       'serial_num': serialNumber,
+                                       'username': ENVOY_INSTALLER_USER})
+        if response.status_code != 200:
+            print(dt_string, 'Installer token request failed with', response.status_code)
+            return None
+    except (requests.exceptions.RequestException, ValueError, KeyError) as e:
+        print(dt_string, 'Exception generating installer token: %s' % e)
+        return None
+    token = response.text.strip()
+    with open(installer_tokenfile, 'w') as f:
+        f.write(token)
+    return token
+
+
+def production_request(control_session, method, payload=None):
+    """GET or PUT the production mode with the installer token (one retry on 401)."""
+    url = 'https://%s%s' % (ENVOY_HOST, PRODUCTION_MODE_PATH)
+    for attempt in (1, 2):
+        token = installer_token(force=(attempt == 2))
+        if not token:
+            return None
+        response = control_session.request(method, url, json=payload, timeout=30, verify=False,
+                                           headers={"Authorization": "Bearer " + token})
+        if response.status_code != 401:
+            return response
+        print(dt_string, 'Installer token rejected by the Envoy, renewing')
+    return response
+
+
+def scrape_production_control():
+    """Publish production on/off state and apply ON/OFF commands.
+
+    State: PRODUCTION_TOPIC (ON/OFF, retained); commands: PRODUCTION_COMMAND_TOPIC.
+    ON clears powerForcedOff on the Envoy, OFF sets it (all microinverters stop).
+    """
+    control_session = requests.Session()
+    print(dt_string, 'Production switch on', PRODUCTION_TOPIC, '(commands on', PRODUCTION_COMMAND_TOPIC + ')')
+    available = None
+    while True:
+        command = None
+        try:
+            command = production_commands.get(timeout=PRODUCTION_INTERVAL)
+        except queue.Empty:
+            pass
+        try:
+            if command:
+                # The Envoy expects arr [1] to force production off and [0] to release it.
+                body = {'length': 1, 'arr': [1 if command == 'OFF' else 0]}
+                response = production_request(control_session, 'PUT', body)
+                if response is None or response.status_code not in (200, 204):
+                    print(dt_string, 'Production', command, 'failed:',
+                          None if response is None else response.status_code)
+                else:
+                    print(dt_string, 'Production switched', command)
+                    time.sleep(2)  # let the Envoy apply it before reading back
+            response = production_request(control_session, 'GET')
+            if response is None or response.status_code != 200:
+                raise ValueError('state read returned %s' % (None if response is None else response.status_code))
+            forced_off = bool(response.json().get('powerForcedOff'))
+            client.publish(PRODUCTION_TOPIC, 'OFF' if forced_off else 'ON', qos=1, retain=True)
+            if available is not True:
+                client.publish(PRODUCTION_AVAILABILITY_TOPIC, 'online', qos=1, retain=True)
+                available = True
+        except (requests.exceptions.RequestException, ValueError) as e:
+            print(dt_string, 'Production state unavailable: %s' % e)
+            if available is not False:
+                client.publish(PRODUCTION_AVAILABILITY_TOPIC, 'offline', qos=1, retain=True)
+                available = False
+
+
 def scrape_stream():
     serial = serialNumber.encode("utf-8")
     ENVOY_PASSWORD=emupwGetMobilePasswd(serial, userName)
@@ -698,6 +861,12 @@ def main():
             threading.Thread(target=scrape_inverters, daemon=True).start()
         else:
             print(dt_string, 'INVERTERS needs firmware 7 or 8, not starting the microinverter poll')
+
+    if PRODUCTION_SWITCH:
+        if envoy_version in (7, 8):
+            threading.Thread(target=scrape_production_control, daemon=True).start()
+        else:
+            print(dt_string, 'The production switch needs firmware 7 or 8, not starting it')
 
 if __name__ == '__main__':
     main()

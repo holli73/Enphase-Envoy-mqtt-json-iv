@@ -1,6 +1,6 @@
 name: "Stream mqtt from Enphase Envoy"
 description: "Converts Envoy Json to mqtt - V5, v7 and v8 with batteries"
-version: "1.0.27"
+version: "1.0.28"
 slug: "envoy_to_mqtt_json"
 init: false
 arch:
@@ -46,4 +46,14 @@ schema:
   INVERTERS: bool?
   INVERTERS_INTERVAL: float?
   INVERTERS_TOPIC: str?
+  # Production on/off switch (firmware 7 and 8): needs an Enlighten INSTALLER
+  # account, the Envoy refuses this from owner tokens. Off unless both are set.
+  # State on PRODUCTION_TOPIC (default MQTT_TOPIC + "/production"), commands
+  # ON/OFF on PRODUCTION_TOPIC + "/set"; announced to HA by MQTT discovery.
+  ENVOY_INSTALLER_USER: str?
+  ENVOY_INSTALLER_PASS: password?
+  PRODUCTION_TOPIC: str?
+  PRODUCTION_INTERVAL: float?
+  MQTT_DISCOVERY: bool?
+  DISCOVERY_PREFIX: str?
   RETRY_DELAY: float?  

@@ -367,6 +367,12 @@ runs entirely from the environment.
 | `INVERTERS` | `false` | Also publish per-microinverter data (FW7/8, see below) |
 | `INVERTERS_INTERVAL` | `60` | Seconds between microinverter polls (minimum `10`; the micros report to the Envoy about every 5-15 minutes) |
 | `INVERTERS_TOPIC` | `MQTT_TOPIC` + `/inverters` | Topic for the retained microinverter document |
+| `ENVOY_INSTALLER_USER` | _(none)_ | Enlighten **installer** account email; enables the production switch (FW7/8) |
+| `ENVOY_INSTALLER_PASS` | _(none)_ | Password of that installer account |
+| `PRODUCTION_TOPIC` | `MQTT_TOPIC` + `/production` | State topic of the production switch (`ON`/`OFF`, retained); commands go to this topic + `/set` |
+| `PRODUCTION_INTERVAL` | `60` | Seconds between production state reads (minimum `10`) |
+| `MQTT_DISCOVERY` | `true` | Announce the production switch to Home Assistant via MQTT discovery |
+| `DISCOVERY_PREFIX` | `homeassistant` | MQTT discovery prefix |
 
 Booleans accept `true` or `false`. Numeric values use a dot as decimal
 separator (e.g. `0.6`); invalid values fall back to the default. The path to
@@ -422,6 +428,21 @@ mqtt:
         {% set vals = sns | select('in', inv) | map('extract', inv) | map(attribute='wh_lifetime', default=none) | reject('none') | list %}
         {{ (vals | sum / 1000) | round(3) if vals | count == sns | count else none }}
 ```
+
+### Production on/off switch (`ENVOY_INSTALLER_USER`)
+
+The Envoy can stop all microinverters ("power forced off", e.g. during
+negative feed-in prices). It only accepts that request with an **installer**
+token, so set `ENVOY_INSTALLER_USER` / `ENVOY_INSTALLER_PASS` to an Enlighten
+installer account; the normal polling keeps using `ENVOY_USER`. Installer
+tokens are valid for 12 hours and are renewed automatically.
+
+- State: `PRODUCTION_TOPIC` (`ON` = producing, `OFF` = forced off), retained,
+  read every `PRODUCTION_INTERVAL` seconds and right after a command.
+- Commands: publish `ON` or `OFF` (not retained) to `PRODUCTION_TOPIC/set`.
+- Availability: `PRODUCTION_TOPIC/available` (`online`/`offline`).
+- With `MQTT_DISCOVERY` (default on) Home Assistant creates the switch
+  `switch.envoy_<serial>_production_mqtt` automatically.
 
 ## To manually run Script
 ```
