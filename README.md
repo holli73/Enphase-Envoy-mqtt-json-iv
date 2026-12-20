@@ -410,6 +410,11 @@ With `INVERTERS: true` (firmware 7 and 8) a second loop polls
 keeps its last known values: `wh_lifetime` never goes backwards, it pauses and
 catches up. After a restart the values are restored from the retained message.
 
+__Note:__ some firmware (seen on D8.3.6022) lists at most 50 microinverters in
+`/ivp/pdm/device_data`, so larger systems only get `wh_lifetime` for 50 of
+them. `w` from `/api/v1/production/inverters` is always there for every micro;
+summing it per group and scaling to the production meter gives a reliable split.
+
 Example: the summed production of a group of micros (e.g. one roof side) as an
 energy sensor for the Energy dashboard:
 
@@ -425,8 +430,11 @@ mqtt:
       value_template: >
         {% set sns = ['122342037731', '122342037604'] %}
         {% set inv = value_json.inverters %}
-        {% set vals = sns | select('in', inv) | map('extract', inv) | map(attribute='wh_lifetime', default=none) | reject('none') | list %}
-        {{ (vals | sum / 1000) | round(3) if vals | count == sns | count else none }}
+        {% set ns = namespace(wh=0, n=0) %}
+        {% for sn in sns if sn in inv and inv[sn].wh_lifetime is defined %}
+          {% set ns.wh = ns.wh + inv[sn].wh_lifetime %}{% set ns.n = ns.n + 1 %}
+        {% endfor %}
+        {{ (ns.wh / 1000) | round(3) if ns.n == sns | count else none }}
 ```
 
 ### Production on/off switch (`ENVOY_INSTALLER_USER`)
@@ -442,7 +450,8 @@ tokens are valid for 12 hours and are renewed automatically.
 - Commands: publish `ON` or `OFF` (not retained) to `PRODUCTION_TOPIC/set`.
 - Availability: `PRODUCTION_TOPIC/available` (`online`/`offline`).
 - With `MQTT_DISCOVERY` (default on) Home Assistant creates the switch
-  `switch.envoy_<serial>_production_mqtt` automatically.
+  "PV production" on the device "Envoy <serial> (MQTT)" automatically
+  (entity e.g. `switch.envoy_<serial>_mqtt_pv_production`).
 
 ## To manually run Script
 ```
